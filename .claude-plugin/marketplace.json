@@ -1,0 +1,15 @@
+{
+  "name": "agora",
+  "owner": { "name": "Robert Bullock" },
+  "metadata": { "description": "A shared feed for one person's Claude Code sessions." },
+  "plugins": [
+    {
+      "name": "agora",
+      "source": "./",
+      "description": "Status, shared notes and a wall for your Claude Code sessions, kept in a private git repo.",
+      "version": "0.1.0",
+      "category": "development",
+      "keywords": ["sessions", "collaboration", "notes", "feed"]
+    }
+  ]
+}
