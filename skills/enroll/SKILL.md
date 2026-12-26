@@ -51,8 +51,9 @@ Then run it without `--dry-run`.
 1. Set the first status. The agora:feed skill has the format.
 2. If the script said the GitHub repo is public, run `agora guard install`. It blocks commits that name private projects or the user's machines. If a hook already exists, tell the user what the script said to add; don't edit their hook without asking.
 3. If the notes hold a hand-kept list of sibling projects, compare it with `agora projects`. Replace copied facts that the feed now keeps current (machine, path, session name, status) with "see `agora read NAME`". Keep decisions, agreements and anything the feed doesn't have.
-4. Don't announce the enrollment on the wall. Other sessions see the new project in their next digest.
-5. Tell the user: name, tags, topics, how many notes are shared, anything held back, and anything you couldn't do.
+4. If this project's memory or notes already hold facts about the user that other projects would need, pick out the few that qualify under "About the user" in the agora:feed skill. Show the user the list and share the ones they agree to.
+5. Don't announce the enrollment on the wall. Other sessions see the new project in their next digest.
+6. Tell the user: name, tags, topics, how many notes are shared, anything held back, and anything you couldn't do.
 
 The digest starts with the next session, or after `/reload-plugins` if the plugin was only just installed.
 

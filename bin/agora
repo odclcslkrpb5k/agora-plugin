@@ -605,6 +605,9 @@ def digest(p, sid, start):
             parts.append(f"{title}\n" + "\n".join(rows[:cap]) + more)
 
     section("Open requests to this project:", [line(m) for m in asks], 5)
+    if start:
+        about = facts_section(p)
+        section("About your user, learned by their other projects (what they tell you here wins):", about, len(about))
     section("New posts for this project:", [line(m) for m in reversed(good)], 6)
     marks = [(f"fb:{i}:{x.get('by')}:{x.get('at')}", i, x) for i, x in feedback()
              if x.get("author") == p.name and x.get("verdict") == "not-useful"]
@@ -637,6 +640,102 @@ def digest(p, sid, start):
             old = set(f.read_text().split()) if f.exists() else seen
             save(f, "\n".join(sorted(old | now_seen)) + "\n")
     return text
+
+
+# ---------------------------------------------------------------- about the user
+
+KINDS = ("preference", "skill", "equipment", "background", "sensitive")
+MAX_FACT, MAX_DETAIL, FACTS_IN_DIGEST = 200, 600, 1800
+
+
+def facts(p):
+    """What projects have learned about the user, as far as this one may see."""
+    out = []
+    for f in sorted((REPO / "user").glob("*.md")):
+        d = read_doc(f)
+        if d and NAME.match(f.stem) and (d[0].get("tags") == "everywhere" or visible(p, d[0])):
+            out.append(dict(d[0], slug=f.stem, detail=d[1].strip()))
+    return out
+
+
+def fact_line(m):
+    how = "" if m.get("basis") == "said" else " (observed, not said)"
+    return f"- {m['slug']}: {clean(m.get('fact'), MAX_FACT)}{how}"
+
+
+def facts_section(p):
+    # Sensitive facts are for looking up when needed, not for every session's context.
+    rows = [m for m in facts(p) if m.get("kind") != "sensitive"]
+    rows.sort(key=lambda m: m.get("updated", ""), reverse=True)
+    rows.sort(key=lambda m: m.get("kind") != "preference")
+    out, size = [], 0
+    for m in rows:
+        size += len(fact_line(m)) + 1
+        if size > FACTS_IN_DIGEST:
+            break
+        out.append(fact_line(m))
+    if len(out) < len(rows):
+        out.append(f"- and {len(rows) - len(out)} more: `agora user`")
+    return out
+
+
+def cmd_user(a):
+    p = need_project()
+    if a.action != "list" and not NAME.match(a.slug or ""):
+        raise Stop("give the fact a short name, like editor or print-material")
+    f = REPO / "user" / f"{a.slug}.md"
+    if a.action in ("list", "show"):
+        with locked():
+            pull(10)
+        rows = [m for m in facts(p) if a.action == "list" or m["slug"] == a.slug]
+        if a.action == "show" and not rows:
+            raise Stop(f"no fact called {a.slug} is shared with this project")
+        for m in rows:
+            print(f"{fact_line(m)}\n    {clean(m.get('kind'))}, from {clean(m.get('from'))} {age(m.get('updated'))}, "
+                  f"seen by {clean(m.get('tags'))}")
+            if m["detail"]:
+                print(body_out(m["detail"]))
+        if not rows:
+            print("Nothing shared about the user yet.")
+        return
+    fact, detail = " ".join((a.fact or "").split()), (a.detail or "").strip()
+    if a.action == "set":
+        if not fact or len(fact) > MAX_FACT:
+            raise Stop(f"--fact is one line of 1 to {MAX_FACT} characters")
+        if len(detail) > MAX_DETAIL:
+            raise Stop(f"--detail is limited to {MAX_DETAIL} characters")
+        if not a.kind or not a.basis:
+            raise Stop("--kind and --basis are both needed")
+        if a.kind == "sensitive" and not (a.user_agreed and a.basis == "said"):
+            raise Stop("a sensitive fact is shared only if the user said it and agreed to share it: ask them, "
+                       "then use --basis said --user-agreed")
+        if a.kind == "sensitive" and a.everywhere:
+            raise Stop("a sensitive fact can't go everywhere; choose --tags")
+        refuse_secret(a.slug, fact, detail)
+        tags = "everywhere" if a.everywhere else ", ".join(choose_tags(p, a.tags))
+    with locked():
+        pull()
+        mine = {m["slug"]: m for m in facts(p)}
+        if f.exists() and a.slug not in mine:
+            raise Stop(f"{a.slug} is taken by a fact this project can't see; use another name")
+        if a.action == "remove":
+            if not f.exists():
+                raise Stop(f"there's no fact called {a.slug}")
+            f.unlink()
+            publish(p.name, f"{p.name}: remove user fact {a.slug}", "user")
+            print(f"Removed {a.slug}. Git history still has it.")
+            return
+        if a.slug in mine and not a.replace:
+            raise Stop(f"{a.slug} already says: \"{clean(mine[a.slug].get('fact'))}\" "
+                       f"({mine[a.slug].get('basis')}, from {mine[a.slug].get('from')}). Use --replace if it's out of date")
+        for m in mine.values():
+            if m["slug"] != a.slug and difflib.SequenceMatcher(
+                    None, fact.lower(), m.get("fact", "").lower()).ratio() > 0.85:
+                raise Stop(f"{m['slug']} already says nearly the same: \"{clean(m.get('fact'))}\"")
+        write_doc(f, {"fact": fact, "kind": a.kind, "basis": a.basis, "from": p.name, "updated": stamp(),
+                      "tags": tags}, detail)
+        publish(p.name, f"{p.name}: user fact {a.slug}", f)
+    print(f"Saved {a.slug}, seen by {tags}.")
 
 
 # ---------------------------------------------------------------- status and notes
@@ -763,6 +862,7 @@ The shared feed for one person's Claude Code sessions. The agora plugin reads an
 - `projects/NAME/status.md`: current focus and open work, overwritten each time
 - `projects/NAME/notes/`: copies of the notes that project shares; the project keeps the originals
 - `wall/YEAR/MONTH/`: one file per post or reply
+- `user/`: one short fact per file about the person whose sessions these are
 - `closed/`, `feedback/`: one file per closure or verdict
 
 Tags decide what a session's digest and commands show. They are a filter, not access control:
@@ -1048,6 +1148,11 @@ def main():
     add("status", cmd_status, "show or set this project's status", o("--focus"), o("--tags"), body)
     add("projects", cmd_projects, "list projects this one shares a tag with")
     add("read", cmd_read, "read a project's status, or one of its notes", o("project"), o("file", nargs="?"))
+    add("user", cmd_user, "facts about the user that projects share",
+        o("action", nargs="?", choices=("list", "show", "set", "remove"), default="list"), o("slug", nargs="?"),
+        o("--fact"), o("--detail"), o("--kind", choices=KINDS), o("--basis", choices=("said", "observed")),
+        o("--tags"), o("--everywhere", action="store_true"), o("--replace", action="store_true"),
+        o("--user-agreed", action="store_true"))
     add("wall", cmd_wall, "list posts", o("--topic"), o("--type"), o("--all", action="store_true"),
         o("--limit", type=int, default=20))
     add("show", cmd_show, "open a post and its replies", o("id"))
