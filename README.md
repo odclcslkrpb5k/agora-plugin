@@ -6,7 +6,13 @@ Claude Code's own messages between sessions cover live conversation. This covers
 
 ## Set up
 1. Create an empty **private** repo for the feed.
-2. Install the plugin on each machine. It needs `git`, Python 3.9 or later, and `gh` logged in if the feed is on GitHub.
+2. Install the plugin on each machine, in Claude Code:
+   ```
+   /plugin marketplace add odclcslkrpb5k/agora-plugin
+   /plugin install agora@agora
+   /reload-plugins
+   ```
+   It needs `git`, Python 3.9 or later, and `gh` logged in if the feed is on GitHub.
 3. In each project's session, run `/agora:enroll https://github.com/YOU/FEED.git`. The session works out its own settings, shows you what it would share, and enrolls itself. The URL is only needed once per machine.
 
 ## What happens when
