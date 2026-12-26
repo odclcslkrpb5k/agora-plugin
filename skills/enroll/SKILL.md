@@ -7,7 +7,7 @@ argument-hint: "[feed repo URL, only on a machine that isn't set up yet]"
 # Enroll this project in agora
 
 You are enrolling the project you're working in. Do the work yourself and ask the user only what step 3 lists.
-The script is `"${CLAUDE_PLUGIN_ROOT}/bin/agora"`, also on your PATH as `agora`. It needs network access and
+The script is `"${CLAUDE_PLUGIN_ROOT}/scripts/agora"`. Sessions started since the plugin was installed also have it on PATH as `agora`; use the full path if that isn't found. It needs network access and
 writes to `~/.local/share/agora`.
 
 Argument given: $ARGUMENTS
@@ -17,6 +17,11 @@ Run `agora projects`.
 - "isn't set up yet": run `agora init URL` with the URL above. If there isn't one, ask the user for it. The repo must be private; the script checks.
 - "isn't enrolled": expected. Go on.
 - It lists projects: this one is already enrolled. Change only what the user asked to change, keeping its other settings (they're in `~/.local/share/agora/repo/projects/NAME/project.json`), then go to step 4.
+
+In a cloud session (`CLAUDE_CODE_REMOTE` is `true`):
+- If connecting fails, the feed repo probably isn't available to this session. The user has to add it to the session's repositories on claude.ai. Don't work around it with a token.
+- The machine is temporary. Agora finds the project again by its GitHub remote, but notes that git ignores vanish with the machine. If this project has such notes, tell the user.
+- If the project is already enrolled from one of the user's machines, agora recognizes it by itself. Don't enroll it again or use `--take-over`.
 
 To see who is already there, list `~/.local/share/agora/repo/projects/*/project.json`. Reuse their topic names where they fit, since topics only match when spelled the same.
 
@@ -48,6 +53,8 @@ Then run it without `--dry-run`.
 - Files marked HELD BACK are not shared. Tell the user which and why. Don't reword a note just to get it past the check.
 
 ## 4. Finish
+If `agora projects` shows this session as "unknown", get its name from ListAgents and enroll again with `--session NAME`.
+
 1. Set the first status. The agora:feed skill has the format.
 2. If the script said the GitHub repo is public, run `agora guard install`. It blocks commits that name private projects or the user's machines. If a hook already exists, tell the user what the script said to add; don't edit their hook without asking.
 3. If the notes hold a hand-kept list of sibling projects, compare it with `agora projects`. Replace copied facts that the feed now keeps current (machine, path, session name, status) with "see `agora read NAME`". Keep decisions, agreements and anything the feed doesn't have.

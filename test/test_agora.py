@@ -4,7 +4,7 @@ import json, os, re, subprocess, sys, tempfile, time, unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-AGORA = Path(__file__).resolve().parent.parent / "bin/agora"
+AGORA = Path(__file__).resolve().parent.parent / "scripts/agora"
 
 
 class Machine:
@@ -15,14 +15,14 @@ class Machine:
 
     def env(self, **k):
         e = {x: v for x, v in os.environ.items() if not x.startswith(("CLAUDE", "AGORA", "GIT_"))}
-        return dict(e, HOME=str(self.home), AGORA_HOST=self.host, GIT_CONFIG_NOSYSTEM="1", **k)
+        return {**e, "HOME": str(self.home), "AGORA_HOST": self.host, "GIT_CONFIG_NOSYSTEM": "1", **k}
 
-    def run(self, project, *args, stdin="", ok=True, **env):
+    def run(self, project, *args, stdin="", ok=True, out_only=False, **env):
         r = subprocess.run([str(AGORA), *args], cwd=project or self.home, input=stdin, text=True,
                            capture_output=True, env=self.env(**env))
         if ok is not None:
             assert (r.returncode == 0) == ok, (args, r.returncode, r.stdout, r.stderr)
-        return r.stdout + r.stderr
+        return r.stdout if out_only else r.stdout + r.stderr
 
     def project(self, name, notes=None, git=True):
         d = self.home / "Projects" / name
@@ -43,7 +43,7 @@ class Machine:
 
     def hook(self, d, event, sid="s1", **env):
         extra = env.pop("data", {})
-        out = self.run(d, "hook", event, stdin=json.dumps(dict(extra, session_id=sid, cwd=str(d))), **env)
+        out = self.run(d, "hook", event, stdin=json.dumps(dict(extra, session_id=sid, cwd=str(d))), out_only=True, **env)
         if not out.strip():
             return ""
         j = json.loads(out)
@@ -426,6 +426,76 @@ class Feed(unittest.TestCase):
         text = self.a.hook(a, "session-start")
         self.assertIn("more: `agora user`", text)
         self.assertLess(len(text), 3000)
+
+    def cloud(self, repo_url="http://proxy@127.0.0.1:99/git/Me/Alpha", name="alpha"):
+        """A new cloud machine with a fresh clone: no .agora, no feed, no ignored files."""
+        m = Machine(Path(self.tmp.name), f"vm{time.time_ns()}")
+        d = m.project(name)
+        m.git(d, "remote", "add", "origin", repo_url)
+        return m, d, dict(CLAUDE_CODE_REMOTE="true", AGORA_REPO=str(self.bare), AGORA_HOST="")
+
+    def test_cloud_session_connects_and_survives_rebuild(self):
+        b, _ = self.enroll(self.b, "beta")
+        m, d, env = self.cloud()
+        self.assertEqual(m.hook(d, "session-start", **env), "")
+        (d / "claude-notes").mkdir()
+        (d / "claude-notes/n.md").write_text("cloudnote")
+        m.run(d, "enroll", "--tags", "personal", "--about", "x", "--notes", "all", "--notes-dir", "claude-notes",
+              "--session", "Alpha cloud", **env)
+        self.assertIn('"Alpha cloud" on cloud', self.b.run(b, "projects"))
+        m, d, env = self.cloud()                 # rebuilt: the ignored notes are gone
+        self.assertIn("`alpha`", m.hook(d, "session-start", **env))
+        self.assertEqual(m.git(d, "status", "--porcelain").stdout, "")
+        self.assertIn("missing here", m.run(d, "sync", **env))
+        self.assertIn("cloudnote", self.b.run(b, "read", "alpha", "n.md"))
+
+    def test_cloud_visit_leaves_local_project_alone(self):
+        a = self.a.project("alpha", {"n.md": "localnote"})
+        self.a.git(a, "remote", "add", "origin", "git@github.com:me/alpha.git")
+        self.a.run(a, "enroll", "--tags", "personal", "--about", "x", "--notes", "all", "--notes-dir", "claude-notes")
+        before = json.loads((self.a.repo / "projects/alpha/project.json").read_text())
+        m, d, env = self.cloud()
+        self.assertIn("`alpha`", m.hook(d, "session-start", **env))
+        (d / "claude-notes").mkdir()
+        (d / "claude-notes/other.md").write_text("from the visit")
+        m.hook(d, "stop", **env)
+        m.run(d, "sync", **env)
+        m.run(d, "status", "--focus", "Set from the cloud", stdin="x", **env)
+        self.a.run(a, "sync")
+        self.assertEqual(json.loads((self.a.repo / "projects/alpha/project.json").read_text()), before)
+        self.assertIn("localnote", self.a.run(a, "read", "alpha", "n.md"))
+        self.assertNotIn("other.md", self.a.run(a, "read", "alpha"))
+        self.assertIn("Set from the cloud", self.a.run(a, "status"))
+
+    def test_cloud_says_why_it_cannot_connect(self):
+        m, d, env = self.cloud()
+        self.assertIn("couldn't connect", m.hook(d, "session-start", **dict(env, AGORA_REPO=str(self.bare) + "-no")))
+        self.assertFalse(m.repo.exists())
+
+    def test_second_local_clone_is_not_adopted(self):
+        a = self.a.project("alpha")
+        self.a.git(a, "remote", "add", "origin", "git@github.com:me/alpha.git")
+        self.a.run(a, "enroll", "--tags", "personal", "--about", "x")
+        b = self.b.project("alpha")
+        self.b.git(b, "remote", "add", "origin", "git@github.com:me/alpha.git")
+        self.assertEqual(self.b.hook(b, "session-start"), "")
+
+    def test_missing_notes_folder_is_not_a_deletion(self):
+        a, _ = self.enroll(self.a, "alpha", "personal", "--notes", "all", "--notes-dir", "claude-notes",
+                           notes={"n.md": "keepme"})
+        (a / "claude-notes").rename(a / "moved")
+        self.a.run(a, "sync")
+        self.assertIn("keepme", self.a.run(a, "read", "alpha", "n.md"))
+
+    def test_script_is_put_on_path(self):
+        d = self.a.project("stranger")
+        f = self.a.home / "envfile"
+        self.a.hook(d, "session-start", CLAUDE_ENV_FILE=str(f))
+        r = subprocess.run(["bash", "-c", f". {f}; command -v agora; command -v ls"], capture_output=True, text=True)
+        self.assertEqual(r.stdout.split()[0], str(AGORA))
+
+    def test_no_bin_folder(self):
+        self.assertFalse((AGORA.parent.parent / "bin").exists(), "claude.ai refuses plugins with a top-level bin/")
 
     def test_leave(self):
         a, _ = self.enroll(self.a, "alpha")

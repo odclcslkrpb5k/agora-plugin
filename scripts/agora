@@ -8,7 +8,8 @@ HOME = Path.home()
 CONFIG = Path(os.environ.get("AGORA_CONFIG", HOME / ".config/agora/config.json"))
 DATA = Path(os.environ.get("AGORA_DATA", HOME / ".local/share/agora"))
 REPO = DATA / "repo"
-HOST = os.environ.get("AGORA_HOST") or socket.gethostname().split(".")[0]
+CLOUD = os.environ.get("CLAUDE_CODE_REMOTE") == "true"     # a cloud session: fresh clone, throwaway machine
+HOST = os.environ.get("AGORA_HOST") or ("cloud" if CLOUD else socket.gethostname().split(".")[0])
 
 TYPES = ("request", "announcement", "finding")
 EXPIRES = {"announcement": 30, "finding": 90, "request": None, "reply": 30}
@@ -247,8 +248,50 @@ class Project:
         return load(self.dir / "project.json", {}) or {}
 
     @property
+    def guest(self):
+        return bool((load(self.local / "project.json") or {}).get("guest"))
+
+    @property
     def tags(self):
         return set(self.info.get("tags", []))
+
+
+def origin_of(root):
+    """owner/name of the project's remote, whatever proxy or protocol the URL goes through."""
+    r = run(["git", "remote", "get-url", "origin"], cwd=root)
+    m = re.search(r"[:/]([^/:\s]+/[^/:\s]+?)(?:\.git)?/?\s*$", r.stdout) if not r.returncode else None
+    return m[1].lower() if m else ""
+
+
+def visibility(slug):
+    # Not `gh repo view`: that needs GraphQL, which cloud sessions block.
+    r = run(["gh", "api", f"repos/{slug}", "-q", ".visibility"])
+    return r.stdout.strip().lower() if not r.returncode else ""
+
+
+def adopt(start):
+    """A rebuilt cloud machine has lost .agora, so recognize the project by its remote."""
+    r = run(["git", "rev-parse", "--show-toplevel"], cwd=start)
+    if r.returncode:
+        return None
+    root = Path(r.stdout.strip())
+    slug = origin_of(root)
+    for name, i in projects() if slug else ():
+        if i.get("repo") == slug:
+            save(root / ".agora/.gitignore", "*\n")
+            # A project that lives on another machine is only visited from here.
+            save(root / ".agora/project.json", {"name": name, "guest": i.get("host") != HOST})
+            p = Project(root, name)
+            start_seen(p)
+            return p
+    return None
+
+
+def start_seen(p):
+    base = p.local / "seen" / "project"
+    if not base.exists():                       # older posts aren't news to a newcomer
+        cut = now() - dt.timedelta(days=14)
+        save(base, "\n".join(m["id"] for m in posts() if (parse_time(m.get("posted")) or cut) < cut) + "\n")
 
 
 def find_project(start=None):
@@ -261,7 +304,7 @@ def find_project(start=None):
         name = (load(d / ".agora/project.json") or {}).get("name", "")
         if NAME.match(name):
             return Project(d, name)
-    return None
+    return adopt(p) if CLOUD and p.is_dir() and (REPO / ".git").exists() else None
 
 
 def need_project():
@@ -763,13 +806,18 @@ def cmd_status(a):
     print("Status updated.")
 
 
-def refresh_address(p, sid=None):
+def address(p, sid=None):
     i = p.info
-    new = dict(i, host=HOST, path=str(p.root), session=session_name(sid) or i.get("session"))
-    if i and new != i:
+    if not i or p.guest:
+        return i
+    return dict(i, host=HOST, path=str(p.root), session=session_name(sid) or i.get("session"),
+                repo=origin_of(p.root) or i.get("repo", ""))
+
+
+def refresh_address(p):
+    new = address(p)
+    if new != p.info:
         save(p.dir / "project.json", new)
-        return True
-    return False
 
 
 def note_files(root, spec):
@@ -809,6 +857,12 @@ def check_note(path):
 def copy_notes(p):
     """Mirror shared notes into the feed. Returns files held back, with reasons."""
     spec, out, held = p.info.get("notes", {}), p.dir / "notes", []
+    if p.guest:
+        return held
+    if spec.get("dir") and not (p.root / spec["dir"]).is_dir():
+        # Ignored by git and missing from a new clone, most likely. Absent isn't the same as deleted.
+        return [f"{spec['dir']} is missing here, so the shared copies were left as they are"] \
+            if (p.dir / "notes.json").exists() else held
     old, index = load(p.dir / "notes.json", {}) or {}, {}
     for rel, path in note_files(p.root, spec):
         tags = sorted(set(spec.get("files", {}).get(rel) or spec["tags"]) & p.tags)
@@ -879,15 +933,15 @@ def cmd_init(a):
         return
     m = re.match(r"(?:https://github\.com/|git@github\.com:)([^/]+/[^/]+?)(?:\.git)?$", a.url)
     if m:
-        r = run(["gh", "repo", "view", m[1], "--json", "visibility", "-q", ".visibility"])
-        if r.returncode:
-            raise Stop("couldn't check that the feed repo is private: " + r.stderr.strip())
-        if r.stdout.strip() != "PRIVATE":
+        seen = visibility(m[1])
+        if seen == "public" or (seen and seen not in ("private", "internal")):
             raise Stop("that repo isn't private. The feed holds private notes, so it has to be")
+        if not seen and not CLOUD:
+            raise Stop("couldn't check that the feed repo is private. Is `gh` logged in, and is the URL right?")
     DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
-    helper = ["-c", "credential.https://github.com.helper=!gh auth git-credential"] if m else []
+    helper = ["-c", "credential.https://github.com.helper=!gh auth git-credential"] if m and not CLOUD else []
     run(["git", *helper, "clone", "-q", a.url, str(REPO)], timeout=120, check=True)
-    if m:
+    if m and not CLOUD:                         # cloud sessions bring their own git access
         git("config", "credential.https://github.com.helper", "!gh auth git-credential")
     # Rebasing needs an identity, and the user's own hooks and signing don't belong here.
     for k, v in (("user.name", f"agora@{HOST}"), ("user.email", "agora@localhost"),
@@ -895,6 +949,9 @@ def cmd_init(a):
         git("config", k, v, check=True)
     with locked():
         if git("rev-parse", "-q", "--verify", "origin/main").returncode:
+            if CLOUD:
+                shutil.rmtree(REPO)
+                raise Stop("that repo has no feed in it yet: set it up from one of your own machines first")
             git("checkout", "-q", "-B", "main")
             save(REPO / "README.md", FEED_README)
             publish("agora", "Start the feed", "README.md")
@@ -966,24 +1023,16 @@ def cmd_enroll(a):
         save(p.local / "project.json", {"name": name})
         info = {"about": " ".join(a.about.split()), "tags": tags, "topics": sorted(set(words(a.topics))),
                 "follows": sorted(set(words(a.follows))), "notes": spec, "host": HOST, "path": str(root),
-                "session": session_name() or old.get("session"), "enrolled": old.get("enrolled") or stamp()}
+                "session": a.session or session_name() or old.get("session"), "repo": origin_of(root), "enrolled": old.get("enrolled") or stamp()}
         save(p.dir / "project.json", info)
         held = copy_notes(p)
         save(p.local / "notes-mark", {"sig": notes_signature(p), "held": held})
-        base = p.local / "seen" / "project"
-        if not base.exists():                   # older posts aren't news to a newcomer
-            cut = now() - dt.timedelta(days=14)
-            save(base, "\n".join(m["id"] for m in posts()
-                                 if (parse_time(m.get("posted")) or cut) < cut) + "\n")
+        start_seen(p)
         publish(name, f"{name}: enroll", p.dir)
     print(f"Enrolled {name}.")
-    r = run(["git", "remote", "get-url", "origin"], cwd=root)
-    if not r.returncode:
-        m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?\s*$", r.stdout)
-        v = run(["gh", "repo", "view", m[1], "--json", "visibility", "-q", ".visibility"]) if m else None
-        if v and v.stdout.strip() == "PUBLIC":
-            print("Its GitHub repo is public. `agora guard install` blocks commits that name private projects "
-                  "or this user's machines.")
+    if origin_of(root) and visibility(origin_of(root)) == "public":
+        print("Its GitHub repo is public. `agora guard install` blocks commits that name private projects "
+              "or this user's machines.")
 
 
 def cmd_leave(a):
@@ -1006,7 +1055,7 @@ def private_names(p):
     extra = CONFIG.parent / "private-names"
     if extra.exists():
         names |= {l.strip() for l in extra.read_text().splitlines() if l.strip() and not l.startswith("#")}
-    return sorted(n for n in names if n and n != p.name)
+    return sorted(n for n in names if n and n not in (p.name, "cloud"))
 
 
 def cmd_guard(a):
@@ -1067,6 +1116,21 @@ def cmd_hook(a):
         data = json.loads(sys.stdin.read() or "{}")
     except ValueError:
         data = {}
+    if a.event == "session-start":
+        env = os.environ.get("CLAUDE_ENV_FILE")     # claude.ai refuses plugins with a bin/ folder
+        if env:
+            with open(env, "a") as f:
+                f.write(f'export PATH="$PATH:"{shlex.quote(str(Path(__file__).resolve().parent))}\n')
+        url = os.environ.get("AGORA_REPO")
+        if CLOUD and url and not (REPO / ".git").exists():
+            try:
+                with contextlib.redirect_stdout(sys.stderr):
+                    cmd_init(argparse.Namespace(url=url))
+            except Stop as e:
+                shutil.rmtree(REPO, ignore_errors=True)
+                hook_out("SessionStart", "Agora, the user's shared feed, couldn't connect in this cloud session. "
+                         f"Tell the user if it matters to the task. Reason: {clean(e, 300)}")
+                return
     if not (REPO / ".git").exists():
         return
     p = find_project(os.environ.get("CLAUDE_PROJECT_DIR") or data.get("cwd"))
@@ -1083,9 +1147,7 @@ def cmd_hook(a):
         if mark.get("held"):
             text += "\n\nNotes held back from the feed: " + "; ".join(clean(h, 200) for h in mark["held"][:5])
         hook_out("SessionStart", text)
-        i = p.info
-        if (i.get("host"), i.get("path")) != (HOST, str(p.root)) or \
-           (session_name(sid) or i.get("session")) != i.get("session"):
+        if address(p, sid) != p.info:
             sync_later(p)
     elif a.event == "prompt":
         f = DATA / "fetched"
@@ -1104,7 +1166,8 @@ def cmd_hook(a):
         sig = notes_signature(p)
         if sig != (load(p.local / "notes-mark", {}) or {}).get("sig"):
             sync_later(p)
-        if data.get("stop_hook_active") or os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk"):
+        one_off = os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk") and not CLOUD
+        if data.get("stop_hook_active") or one_off:
             return
         mark = load(p.local / "status-mark")
         nudged = load(p.local / "nudged", 0) or 0
@@ -1142,7 +1205,7 @@ def main():
         o("--project"), o("--name"), o("--tags", required=True), o("--about", required=True),
         o("--topics", default=""), o("--follows", default=""), o("--notes", choices=("all", "listed", "none"),
           default="none"), o("--notes-dir"), o("--notes-tags"), o("--note", action="append", metavar="FILE[:TAGS]"),
-        o("--take-over", action="store_true"), o("--dry-run", action="store_true"))
+        o("--session", help="this session's name, if it isn't detected"), o("--take-over", action="store_true"), o("--dry-run", action="store_true"))
     add("leave", cmd_leave, "remove this project from the feed")
     add("sync", cmd_sync, "share changed notes and fetch what's new")
     add("status", cmd_status, "show or set this project's status", o("--focus"), o("--tags"), body)

@@ -1,6 +1,6 @@
 {
   "name": "agora",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "A shared feed for one person's Claude Code sessions across machines: each project's focus, shared notes, and a wall for requests, announcements and findings.",
   "author": { "name": "Robert Bullock" },
   "keywords": ["sessions", "collaboration", "notes", "feed"]
