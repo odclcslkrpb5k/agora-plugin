@@ -8,9 +8,7 @@ jobs:
     strategy:
       matrix:
         python: ["3.9", "3.13"]
+    container: python:${{ matrix.python }}   # the runner itself no longer offers 3.9
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: ${{ matrix.python }}
       - run: python test/test_agora.py
